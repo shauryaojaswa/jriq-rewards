@@ -1,0 +1,5 @@
+# Local secrets stay out of the repo.
+.env
+.env.*
+*.local
+.DS_Store
