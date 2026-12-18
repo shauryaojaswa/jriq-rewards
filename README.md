@@ -70,6 +70,44 @@ Or paste them into the Supabase SQL editor in filename order.
 > One store-specific migration (a ten-tier ladder built for a named client) is
 > excluded. The generic engine that supports it is included.
 
+## Idempotency race test
+
+`tests/idempotency_race.py` fires N simultaneous identical
+`submit_customer_entry` calls (same request UUID, same payload, as the public
+`anon` role) and checks the database and the responses:
+
+- exactly one `submissions` row exists for the request UUID, with one claim code;
+- every successful RPC response carries that same submission id and claim code;
+- `tier_gift_options.quantity_claimed` increased exactly once;
+- a follow-up sequential retry returns the same claim;
+- `duplicate_claims` is 0.
+
+To run it locally against a scratch database (never production):
+
+```sh
+docker run --name jriq-race-db -e POSTGRES_PASSWORD=eval -e POSTGRES_USER=eval \
+  -e POSTGRES_DB=jriq_eval -p 127.0.0.1:55432:5432 -d postgres:17-alpine
+for f in tests/supabase_shim.sql supabase/migrations/*.sql; do
+  psql "postgresql://eval:eval@127.0.0.1:55432/jriq_eval" -v ON_ERROR_STOP=1 -q -f "$f"
+done
+pip install "psycopg[binary]"
+python tests/idempotency_race.py \
+  --dsn postgresql://eval:eval@127.0.0.1:55432/jriq_eval --concurrency 20
+```
+
+`tests/supabase_shim.sql` supplies the minimal Supabase roles/schemas
+(`anon`, `auth.users`/`auth.uid()`, `storage.*`, `supabase_migrations`) that the
+migrations reference.
+
+Measured on Postgres 17 (2026-12-18): **0 duplicate claims across 20 concurrent
+retries**, in six runs. Each run created exactly 1 submission row
+with 1 claim code, consumed 1 unit of stock, and returned that same claim on the
+sequential retry. Two notes on the burst: thread timing decides how many
+retries return the claim before the first commit (5–10 of 20 in those runs);
+the rest are rejected by the existing per-phone 5/hour rate limiter with
+`Too many entries. Please try again later` and create nothing. Those rejections
+are reported separately by the script and are not duplicate claims.
+
 ## What I would change
 
 Move the public rate limit from the edge into Postgres (or a queue) so it is
